@@ -1,6 +1,6 @@
 # 🚀 FluentCRM MCP Server
 
-**MCP Server for FluentCRM** - manage your entire marketing automation directly from Cursor!
+**MCP Server for FluentCRM** on the Blockli MCP gateway: the Blockli Assistant manages a site's FluentCRM through the signed site link.
 
 ---
 
@@ -39,9 +39,7 @@ Everything directly from Cursor, in conversation with Claude!
 
 - ✅ Node.js 18+
 - ✅ npm or yarn
-- ✅ Access to FluentCRM API (your WordPress domain)
-- ✅ Cursor with MCP support
-- ✅ API Key from FluentCRM (generate in Settings → Rest API)
+- ✅ A WordPress site with FluentCRM and the latest Blockli Assistant plugin, linked to Blockli
 
 ---
 
@@ -70,92 +68,34 @@ You should see:
 ✅ dist/fluentcrm-mcp-server.js (compiled)
 ```
 
-### Step 4: Test connection
+### Step 4: Run it
 
 ```bash
-export FLUENTCRM_API_USERNAME="your_username"
-export FLUENTCRM_API_PASSWORD="your_password"
-npm start
+PORT=3001 MCP_AUTH_TOKEN=<token> npm start
 ```
 
-You should see:
-```
-🚀 FluentCRM MCP Server running on stdio
-📡 API URL: https://your-domain.com/wp-json/fluent-crm/v2
-👤 Username: your_username
-```
-
-Press `CTRL+C` to stop.
+You should see `🚀 FluentCRM MCP Server running on HTTP port 3001`.
 
 ---
 
 ## Configuration
 
-### 1. Get API Credentials from FluentCRM
+There are no FluentCRM keys or application passwords. The server reaches each site through
+the **site link** the Blockli agent sends with every MCP session:
 
-Step by step:
+| Header                  | Meaning                                                  |
+| ----------------------- | -------------------------------------------------------- |
+| `x-blockli-site-url`    | The site's address, e.g. `https://example.com`           |
+| `x-blockli-tenant`      | The site's Blockli tenant ID                             |
+| `x-blockli-site-secret` | The site secret from the site link                       |
+| `x-blockli-user`        | Optional: WordPress user ID acting (default: the admin who linked the site) |
 
-1. Log in to WordPress: `https://your-domain.com/wp-admin`
-2. Go to: **FluentCRM → Settings → Managers**
-3. Click **Add New Manager**
-4. Enter:
-   - Name: `MCP Server` (or something else)
-   - Role: `Subscriber` (sufficient)
-   - Permissions: Check all FluentCRM permissions
-5. Click **Save Manager**
+Each tool call is signed with the site secret and sent to the Blockli plugin's
+`lean/fcrm/rest` route, which runs the FluentCRM route as that user and returns trimmed
+lists. A session without a site link answers every tool with "this site isn't linked".
 
-6. Go to: **FluentCRM → Settings → Rest API**
-7. Click **Create New Key**
-8. Select the manager you just created
-9. Click **Confirm**
-10. Copy:
-    - **Username** (API_USERNAME)
-    - **Application Password** (API_PASSWORD)
-
-### 2. Set environment variables
-
-**Option A: Edit `.env` file**
-
-```bash
-# .env
-FLUENTCRM_API_USERNAME=your_api_username
-FLUENTCRM_API_PASSWORD=your_api_password
-FLUENTCRM_API_URL=https://your-domain.com/wp-json/fluent-crm/v2
-```
-
-**Option B: Export from terminal**
-
-```bash
-export FLUENTCRM_API_USERNAME="your_api_username"
-export FLUENTCRM_API_PASSWORD="your_api_password"
-```
-
-### 3. Cursor Configuration (MCP)
-
-1. Open Cursor
-2. Press `Cmd+Shift+P` (macOS) or `Ctrl+Shift+P` (Windows/Linux)
-3. Search for: "MCP settings" or "Preferences: Open MCP Settings"
-4. Edit configuration file:
-
-```json
-{
-  "mcpServers": {
-    "fluentcrm": {
-      "command": "node",
-      "args": [
-        "/path/to/your/fluentcrm-mcp-server/dist/fluentcrm-mcp-server.js"
-      ],
-      "env": {
-        "FLUENTCRM_API_USERNAME": "your_api_username",
-        "FLUENTCRM_API_PASSWORD": "your_api_password",
-        "FLUENTCRM_API_URL": "https://your-domain.com/wp-json/fluent-crm/v2"
-      }
-    }
-  }
-}
-```
-
-5. Save and restart Cursor
+Server settings: `PORT`, `MCP_AUTH_TOKEN` (bearer token for `/mcp`) and `MCP_LANG`
+(`en` or `pl`). See [docs/http-deployment.md](docs/http-deployment.md).
 
 ---
 
@@ -294,15 +234,17 @@ Add all contacts with tag "progress-75" to list "Hot-leads"
 
 ## Troubleshooting
 
-### ❌ Error: "Authorization failed"
+### ❌ Error: "This site isn't linked to Blockli yet"
 
-**Cause**: Wrong API Username or Password
+**Cause**: the session had no site-link headers.
 
-**Solution:**
-1. Go to FluentCRM → Settings → Rest API
-2. Check if API Key is active
-3. Copy credentials again
-4. Update `.env` file
+**Solution:** install the latest Blockli Assistant plugin on the site and connect it to Blockli.
+
+### ❌ Error: "This site needs the latest Blockli plugin"
+
+**Cause**: the site's plugin has no `lean/fcrm/rest` route, or its link was reset.
+
+**Solution:** update the Blockli Assistant plugin, then connect the site to Blockli again.
 
 ### ❌ Error: "Connection refused"
 
@@ -323,16 +265,6 @@ npm install
 npm run build
 ```
 
-### ❌ Cursor can't see MCP Server
-
-**Cause**: Wrong file path or missing API credentials
-
-**Solution:**
-1. Check path in MCP configuration (`~/.cursor/settings.json`)
-2. Check if file `dist/fluentcrm-mcp-server.js` exists
-3. Restart Cursor
-4. Check logs: `cat ~/.cursor/logs.txt`
-
 ---
 
 ## API Reference
@@ -345,10 +277,9 @@ FluentCRM API Documentation: [https://rest-api.fluentcrm.com/#introduction](http
 
 ⚠️ **IMPORTANT:**
 
-- ❌ **NEVER** commit `.env` with real credentials to git
-- ❌ **NEVER** share API keys publicly
-- ✅ Use environment variables instead of hardcoding
-- ✅ Regularly rotate API keys
+- ❌ **NEVER** commit `.env` or log a site secret
+- ✅ Always set `MCP_AUTH_TOKEN` on deployed servers
+- ✅ Site owners can rotate the site secret from the Blockli plugin
 
 ---
 

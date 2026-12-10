@@ -14,23 +14,10 @@ Całkowite linki do dokumentacji FluentCRM REST API na której bazuje ten MCP Se
 
 ## 🔑 Authentication
 
-Używamy **HTTP Basic Auth** z API Key wygenerowanym w FluentCRM.
-
-**Endpoint do wygenerowania API Key:**
-```
-FluentCRM → Settings → Rest API → Create New Key
-```
-
-**Jak to działa w MCP Server:**
-```typescript
-// Credentials z .env (nie commituj do git!)
-FLUENTCRM_API_USERNAME=your_username
-FLUENTCRM_API_PASSWORD=your_password
-
-// Konwersja na Basic Auth
-const credentials = Buffer.from(`${username}:${password}`).toString('base64');
-Authorization: Basic ${credentials}
-```
+The server does not call this API over HTTP with a password. Each call goes to the Blockli
+plugin's signed `blockli_assistant/v1/lean/fcrm/rest` route through the site link, and the
+plugin runs the FluentCRM route listed below inside WordPress as the acting user. The
+endpoints below are the FluentCRM routes the tools run.
 
 ---
 

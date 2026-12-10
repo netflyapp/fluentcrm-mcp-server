@@ -6,11 +6,11 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import axios, { AxiosInstance } from 'axios';
 import * as dotenv from 'dotenv';
 import { createServer, IncomingMessage, ServerResponse } from 'http';
 import { t } from './i18n.js';
 import { randomUUID } from 'crypto';
+import { LeanClient, LeanError, type LeanConfig } from './lean-client.js';
 
 dotenv.config();
 
@@ -26,81 +26,68 @@ process.on('unhandledRejection', (reason) => {
   process.exit(1);
 });
 
-const FLUENTCRM_API_URL = process.env.FLUENTCRM_API_URL || 'https://your-domain.com/wp-json/fluent-crm/v2';
-const FLUENTCRM_API_USERNAME = process.env.FLUENTCRM_API_USERNAME || '';
-const FLUENTCRM_API_PASSWORD = process.env.FLUENTCRM_API_PASSWORD || '';
+const NOT_LINKED_MESSAGE =
+  "This site isn't linked to Blockli yet: install the latest Blockli plugin on the site and connect it.";
 
 /**
- * FluentCRM API Client
- * Based on: https://rest-api.fluentcrm.com/#introduction
+ * How the tools reach the site (BA-37): each call goes to the Blockli plugin's signed
+ * lean/fcrm/rest route, which runs the same FluentCRM (or Blockli FluentCRM) REST route
+ * inside WordPress as the acting user and trims list answers. It offers the few
+ * axios-style calls the tools make, so the tool bodies read `response.data` as before.
+ */
+class SiteHttp {
+  constructor(
+    private readonly lean: LeanClient | null,
+    private readonly api: 'fluentcrm' | 'blockli',
+    private readonly label: string,
+  ) {}
+
+  private async call(method: string, path: string, params: Record<string, any> = {}) {
+    if (!this.lean) throw new Error(NOT_LINKED_MESSAGE);
+    // The Blockli client's paths start with /fluentcrm; the plugin route adds that base itself.
+    const route = this.api === 'blockli' ? path.replace(/^\/fluentcrm(?=\/)/, '') : path;
+    try {
+      const res = await this.lean.call<{ data: any }>('fcrm/rest', { api: this.api, method, route, params });
+      return { data: res.data };
+    } catch (e) {
+      if (e instanceof LeanError && e.needsPluginUpdate) {
+        throw new Error('This site needs the latest Blockli plugin: update it on the site, then connect the site to Blockli again.');
+      }
+      const message = (e as Error).message;
+      const err: any = new Error(`${this.label} API Error: ${message}`);
+      err.httpStatus   = e instanceof LeanError ? e.status : undefined;
+      err.responseData = { message, code: e instanceof LeanError ? e.code : undefined };
+      throw err;
+    }
+  }
+
+  get(path: string, config?: { params?: Record<string, any> }) { return this.call('GET', path, config?.params); }
+  post(path: string, data?: any) { return this.call('POST', path, data); }
+  put(path: string, data?: any) { return this.call('PUT', path, data); }
+  delete(path: string, config?: { data?: any; params?: Record<string, any> }) {
+    return this.call('DELETE', path, config?.data ?? config?.params);
+  }
+}
+
+/** The site link from the session's headers, or null when any part is missing. */
+function siteLink(siteUrl: string, tenant: string, secret: string, user: string): LeanConfig | null {
+  if (!siteUrl || !tenant || !secret) return null;
+  return { siteUrl: siteUrl.replace(/\/wp-json.*$/, ''), tenant, secret, user: user || undefined };
+}
+
+/**
+ * FluentCRM client for one MCP session, reaching the site through the site link the
+ * agent sends (x-blockli-site-url, x-blockli-tenant, x-blockli-site-secret and optionally
+ * x-blockli-user). Without a link every tool answers that the site isn't linked.
  */
 class FluentCRMClient {
-  private apiClient: AxiosInstance;
-  private blockliApiClient: AxiosInstance;
-  private baseURL: string;
+  private apiClient: SiteHttp;
+  private blockliApiClient: SiteHttp;
 
-  constructor(baseURL: string, username: string, password: string) {
-    this.baseURL = baseURL;
-    
-    // Basic Auth dla FluentCRM API
-    const credentials = Buffer.from(`${username}:${password}`).toString('base64');
-    
-    this.apiClient = axios.create({
-      baseURL,
-      headers: {
-        'Authorization': `Basic ${credentials}`,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'ngrok-skip-browser-warning': 'true',
-      },
-      timeout: 180000, // 3 minutes — accommodates Render cold-start + API latency
-    });
-
-    // Blockli Assistant REST API client — same WordPress site, same credentials
-    const blockliBase = baseURL.replace(/\/wp-json\/fluent-crm\/v2\/?$/, '') + '/wp-json/blockli_assistant/v1';
-    this.blockliApiClient = axios.create({
-      baseURL: blockliBase,
-      headers: {
-        'Authorization': `Basic ${credentials}`,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-      },
-      timeout: 180000,
-    });
-
-    // Error interceptor
-    this.apiClient.interceptors.response.use(
-      response => response,
-      error => {
-        const data = error.response?.data;
-        console.error('[FluentCRM] API error response body:', JSON.stringify(data));
-        const message = data?.message || error.message;
-        const detail = data && Object.keys(data).length > 0
-          ? ` Full response: ${JSON.stringify(data)}`
-          : '';
-        const err: any = new Error(`FluentCRM API Error: ${message}${detail}`);
-        err.httpStatus   = error.response?.status;
-        err.responseData = data;
-        throw err;
-      }
-    );
-
-    // Error interceptor for blockli assistant endpoints — surfaces PHP error/code/data to MCP clients
-    this.blockliApiClient.interceptors.response.use(
-      response => response,
-      error => {
-        const data = error.response?.data;
-        console.error('[Blockli] API error response body:', JSON.stringify(data));
-        const message = data?.error || data?.message || error.message;
-        const detail = data && Object.keys(data).length > 0
-          ? ` Full response: ${JSON.stringify(data)}`
-          : '';
-        const err: any = new Error(`Blockli API Error: ${message}${detail}`);
-        err.httpStatus   = error.response?.status;
-        err.responseData = data;
-        throw err;
-      }
-    );
+  constructor(link: LeanConfig | null) {
+    const lean = link ? new LeanClient(link, 180_000) : null;
+    this.apiClient = new SiteHttp(lean, 'fluentcrm', 'FluentCRM');
+    this.blockliApiClient = new SiteHttp(lean, 'blockli', 'Blockli');
   }
 
   // ===== SUBSCRIBERS / KONTAKTY =====
@@ -1826,10 +1813,12 @@ async function startHTTP(port: number): Promise<void> {
         transport.onclose = () => {
           if (transport.sessionId) transports.delete(transport.sessionId);
         };
-        const fcrmUrl  = (req.headers['x-fluentcrm-url']      as string) || FLUENTCRM_API_URL;
-        const fcrmUser = (req.headers['x-fluentcrm-username'] as string) || FLUENTCRM_API_USERNAME;
-        const fcrmPass = (req.headers['x-fluentcrm-password'] as string) || FLUENTCRM_API_PASSWORD;
-        const sessionClient = new FluentCRMClient(fcrmUrl, fcrmUser, fcrmPass);
+        // Per-session site link from the request headers.
+        const header = (name: string) => (req.headers[name] as string) || '';
+        const sessionClient = new FluentCRMClient(siteLink(
+          header('x-blockli-site-url'), header('x-blockli-tenant'),
+          header('x-blockli-site-secret'), header('x-blockli-user'),
+        ));
         const sessionServer = createMcpServer(sessionClient);
         await sessionServer.connect(transport);
       }
@@ -1871,7 +1860,6 @@ async function startHTTP(port: number): Promise<void> {
     console.error(`[fluentcrm] PORT env was: ${process.env.PORT}`);
     console.error(`[fluentcrm] node: ${process.version}`);
     console.error(`📡 MCP endpoint: http://0.0.0.0:${port}/mcp`);
-    console.error(`📡 FluentCRM API: ${FLUENTCRM_API_URL}`);
     if (AUTH_TOKEN) console.error('🔒 Bearer auth enabled (MCP_AUTH_TOKEN is set)');
     else console.error('⚠️  No MCP_AUTH_TOKEN set — endpoint is open');
   });
